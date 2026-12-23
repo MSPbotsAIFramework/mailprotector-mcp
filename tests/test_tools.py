@@ -40,6 +40,21 @@ EXPECTED_TOOLS: dict[str, list[str]] = {
     "mailprotector_get_dashboard_stats": [],
 }
 
+NEW_TOOLS: dict[str, list[str]] = {
+    "mailprotector_get_user_group": ["user_group_id"],
+    "mailprotector_list_invoices": ["account_id"],
+    "mailprotector_get_invoice": ["invoice_id"],
+    "mailprotector_create_account": ["name"],
+    "mailprotector_update_account": ["account_id", "name"],
+    "mailprotector_move_domain": ["domain_id", "account_id"],
+    "mailprotector_create_user_group": ["domain_id", "name"],
+    "mailprotector_import_users": ["scope_type", "scope_id", "users"],
+    "mailprotector_delete_account": ["account_id"],
+    "mailprotector_delete_domain": ["domain_id"],
+    "mailprotector_delete_user_group": ["user_group_id"],
+}
+EXPECTED_TOOLS = {**EXPECTED_TOOLS, **NEW_TOOLS}
+
 
 @pytest.fixture
 def mcp():
@@ -47,14 +62,14 @@ def mcp():
 
 
 async def test_tools_list_snapshot(mcp) -> None:
-    """TC-shape test (SOP Sec 10): exactly the 20 designed tools, each with
+    """TC-shape test (SOP Sec 10): the 20 original tools plus the 11 gated ones, each with
     the required args the tech design's contract table specifies."""
     tools = await mcp.list_tools()
     names = {t.name for t in tools}
     assert names == set(EXPECTED_TOOLS), (
         f"missing: {set(EXPECTED_TOOLS) - names}, unexpected: {names - set(EXPECTED_TOOLS)}"
     )
-    assert len(tools) == 20
+    assert len(tools) == 31
 
     by_name = {t.name: t for t in tools}
     for name, required in EXPECTED_TOOLS.items():

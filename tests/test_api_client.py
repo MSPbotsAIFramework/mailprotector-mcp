@@ -313,7 +313,7 @@ async def test_create_user_under_domain_default_group(client: MailprotectorClien
 
 @respx.mock
 async def test_move_user_sends_bare_value_body(client: MailprotectorClient) -> None:
-    route = respx.post(f"{BASE_URL}/users/3314/move.xml").mock(return_value=httpx.Response(200))
+    route = respx.post(f"{BASE_URL}/users/3314/move.xml").mock(return_value=httpx.Response(204))
     await client.move_user(user_id=3314, user_group_id=27)
     assert route.calls.last.request.content == (
         b"<?xml version='1.0' encoding='utf-8'?>\n<user_group_id>27</user_group_id>"
@@ -322,7 +322,7 @@ async def test_move_user_sends_bare_value_body(client: MailprotectorClient) -> N
 
 @respx.mock
 async def test_delete_user_calls_delete_verb(client: MailprotectorClient) -> None:
-    route = respx.delete(f"{BASE_URL}/users/3314.xml").mock(return_value=httpx.Response(200))
+    route = respx.delete(f"{BASE_URL}/users/3314.xml").mock(return_value=httpx.Response(204))
     await client.delete_user(user_id=3314)
     assert route.called
 
@@ -405,7 +405,7 @@ async def test_list_allow_block_rules(client: MailprotectorClient) -> None:
 @respx.mock
 async def test_add_allow_block_rules_hits_create_endpoint(client: MailprotectorClient) -> None:
     route = respx.post(f"{BASE_URL}/domains/545/allow_block_rules.xml").mock(
-        return_value=httpx.Response(200)
+        return_value=httpx.Response(204)
     )
     await client.add_allow_block_rules(
         scope_type="domain", scope_id=545, rules=[{"address": "spam.example.com", "type": "block"}]
@@ -417,7 +417,7 @@ async def test_add_allow_block_rules_hits_create_endpoint(client: MailprotectorC
 @respx.mock
 async def test_remove_allow_block_rules_hits_destroy_endpoint(client: MailprotectorClient) -> None:
     route = respx.post(f"{BASE_URL}/domains/545/allow_block_rules/destroy_rules.xml").mock(
-        return_value=httpx.Response(200)
+        return_value=httpx.Response(204)
     )
     await client.remove_allow_block_rules(
         scope_type="domain", scope_id=545, rules=[{"address": "spam.example.com", "type": "block"}]
@@ -450,7 +450,7 @@ async def test_get_spam_tolerance_parses_inherited_entity(client: MailprotectorC
 @respx.mock
 async def test_reset_spam_tolerance_calls_reset_endpoint(client: MailprotectorClient) -> None:
     route = respx.get(f"{BASE_URL}/domains/32/reset_spam_tolerance.xml").mock(
-        return_value=httpx.Response(200)
+        return_value=httpx.Response(204)
     )
     await client.reset_spam_tolerance(scope_type="domain", scope_id=32)
     assert route.called
@@ -479,7 +479,7 @@ async def test_get_settings_parses_list(client: MailprotectorClient) -> None:
 
 @respx.mock
 async def test_set_settings_hits_set_settings_endpoint(client: MailprotectorClient) -> None:
-    route = respx.post(f"{BASE_URL}/accounts/127/set_settings.xml").mock(return_value=httpx.Response(200))
+    route = respx.post(f"{BASE_URL}/accounts/127/set_settings.xml").mock(return_value=httpx.Response(204))
     await client.set_settings(
         scope_type="account", scope_id=127, items=[{"name": "digest_report_enabled", "value": "false"}]
     )
