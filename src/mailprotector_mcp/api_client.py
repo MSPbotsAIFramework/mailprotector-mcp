@@ -45,6 +45,8 @@ class MailprotectorAPIError(Exception):
         self.outcome_unknown = outcome_unknown
 
 
+_NOT_A_RESULT_ROOTS = frozenset({"html", "body", "head", "div", "error", "errors", "title", "p"})
+
 UNKNOWN_OUTCOME = (
     "The request may have already been executed; check the current state in Mailprotector "
     "before trying again. Do not retry blindly."
@@ -403,6 +405,7 @@ class MailprotectorClient:
         params: dict[str, Any] | None = None,
         body: bytes | None = None,
         write: bool = False,
+        expect: tuple[str, ...] | None = None,
     ) -> ET.Element | None:
         """One call to the vendor. Reads retry on 429/5xx; writes are sent exactly once."""
         write = write or method in ("POST", "PUT", "DELETE")
@@ -463,9 +466,17 @@ class MailprotectorClient:
                     if not response.content.strip():
                         raise unknown(f"empty {status} response", status)
                     try:
-                        return ET.fromstring(response.content)
+                        root = ET.fromstring(response.content)
                     except ET.ParseError as exc:
                         raise unknown(f"{status} response was not XML", status) from exc
+                    tag = str(root.tag).lower()
+                    if (
+                        "{" in tag
+                        or tag in _NOT_A_RESULT_ROOTS
+                        or (expect and root.tag not in expect)
+                    ):
+                        raise unknown(f"{status} response was not the expected XML ({root.tag})", status)
+                    return root
                 if status == 204:
                     return None
                 raise MailprotectorAPIError(status, f"{label} -> {status}: {response.text[:500]}")
@@ -518,7 +529,7 @@ class MailprotectorClient:
     ) -> dict[str, Any]:
         path = f"/accounts/{account_id}/domains.xml" if account_id is not None else "/domains.xml"
         body = _build_flat_xml("domain", {"name": name, "parent_id": parent_id})
-        root = await self._request("POST", path, body=body)
+        root = await self._request("POST", path, body=body, expect=("domain",))
         return _after_write(_parse_domain, root)
 
     async def get_domain_traffic_report(
@@ -572,7 +583,7 @@ class MailprotectorClient:
                 "parent_id": parent_id,
             },
         )
-        root = await self._request("POST", path, body=body)
+        root = await self._request("POST", path, body=body, expect=("user",))
         return _after_write(_parse_user, root)
 
     async def move_user(self, *, user_id: int, user_group_id: int) -> None:
@@ -653,7 +664,7 @@ class MailprotectorClient:
                 "possible_spam_text": possible_spam_text,
             },
         )
-        root = await self._request("POST", path, body=body)
+        root = await self._request("POST", path, body=body, expect=("spam_tolerance",))
         if root is not None:
             return _after_write(_parse_spam_tolerance, root)
         try:
@@ -706,12 +717,15 @@ class MailprotectorClient:
         return result
 
     async def create_account(self, *, name: str) -> dict[str, Any]:
-        root = await self._request("POST", "/accounts.xml", body=_build_flat_xml("account", {"name": name}))
+        root = await self._request(
+            "POST", "/accounts.xml", body=_build_flat_xml("account", {"name": name}), expect=("account",)
+        )
         return _after_write(_parse_account, root)
 
     async def update_account(self, *, account_id: int, name: str) -> dict[str, Any]:
         root = await self._request(
-            "PUT", f"/accounts/{account_id}.xml", body=_build_flat_xml("account", {"name": name})
+            "PUT", f"/accounts/{account_id}.xml", body=_build_flat_xml("account", {"name": name}),
+            expect=("account",),
         )
         return _after_write(_parse_account, root)
 
@@ -728,7 +742,8 @@ class MailprotectorClient:
 
     async def create_user_group(self, *, domain_id: int, name: str) -> dict[str, Any]:
         root = await self._request(
-            "POST", f"/domains/{domain_id}/user_groups.xml", body=_build_flat_xml("user_group", {"name": name})
+            "POST", f"/domains/{domain_id}/user_groups.xml", body=_build_flat_xml("user_group", {"name": name}),
+            expect=("user_group",),
         )
         return _after_write(_parse_user_group, root)
 
@@ -749,6 +764,6 @@ class MailprotectorClient:
                 if user.get(key) is not None:
                     ET.SubElement(elem, key).text = str(user[key])
         body = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-        result = await self._request("POST", path, body=body)
+        result = await self._request("POST", path, body=body, expect=("status",))
         text = (result.text or "").strip() if result is not None else ""
         return {"status": text or None}

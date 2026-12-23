@@ -93,10 +93,14 @@ WRITES = [
         httpx.Response(201),
         httpx.Response(202, content=b" "),
         httpx.Response(200, text="<html>not xml"),
+        httpx.Response(200, content=b"<html><body><h1>Service Maintenance</h1></body></html>"),
+        httpx.Response(200, content=b"<?xml version='1.0'?><html><body>x</body></html>", headers={"content-type": "text/html"}),
+        httpx.Response(200, content=b'<html xmlns="http://www.w3.org/1999/xhtml"><body>x</body></html>'),
+        httpx.Response(200, content=b"<errors><error>boom</error></errors>"),
         httpx.TimeoutException("slow"),
         httpx.ConnectError("drop"),
     ],
-    ids=["500", "502", "302", "empty200", "empty201", "blank202", "nonxml200", "timeout", "disconnect"],
+    ids=["500", "502", "302", "empty200", "empty201", "blank202", "nonxml200", "html200", "html_xml200", "xhtml200", "errors200", "timeout", "disconnect"],
 )
 @respx.mock
 async def test_write_sent_once_and_outcome_unknown(client, name, call, method, path, response) -> None:
@@ -260,3 +264,27 @@ async def test_unexpected_transport_exception_on_write(client) -> None:
     with pytest.raises(MailprotectorAPIError) as err:
         await client.delete_user(user_id=1)
     assert err.value.outcome_unknown
+
+
+@respx.mock
+async def test_wrong_root_tag_on_write_is_unknown_outcome(client) -> None:
+    respx.post(f"{BASE}/accounts.xml").mock(return_value=httpx.Response(200, content=b"<error>x</error>"))
+    with pytest.raises(MailprotectorAPIError) as err:
+        await client.create_account(name="a")
+    assert err.value.outcome_unknown is True
+
+
+@respx.mock
+async def test_html_200_on_old_writes_is_unknown_outcome(client) -> None:
+    page = httpx.Response(200, content=b"<html><body>x</body></html>")
+    respx.post(f"{BASE}/domains.xml").mock(return_value=page)
+    respx.post(f"{BASE}/users/1/move.xml").mock(return_value=page)
+    respx.delete(f"{BASE}/users/1.xml").mock(return_value=page)
+    for call in (
+        lambda: client.create_domain(name="x.com", account_id=None, parent_id=None),
+        lambda: client.move_user(user_id=1, user_group_id=2),
+        lambda: client.delete_user(user_id=1),
+    ):
+        with pytest.raises(MailprotectorAPIError) as err:
+            await call()
+        assert err.value.outcome_unknown is True
