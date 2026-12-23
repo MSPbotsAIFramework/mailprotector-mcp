@@ -19,7 +19,8 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from . import runtime
 from .config import settings
-from .tools import accounts, config as config_tools, domains, groups_users, rules
+from . import explicit
+from .tools import accounts, config as config_tools, domains, extra, groups_users, rules
 
 AUTH_TOKEN_HEADER = "x-mailprotector-auth-token"
 BASE_URL_HEADER = "x-mailprotector-base-url"
@@ -57,6 +58,8 @@ def build_mcp() -> FastMCP:
     groups_users.register(mcp)
     rules.register(mcp)
     config_tools.register(mcp)
+    extra.register(mcp)
+    explicit.install(mcp, extra.GATED_TOOLS)
     return mcp
 
 

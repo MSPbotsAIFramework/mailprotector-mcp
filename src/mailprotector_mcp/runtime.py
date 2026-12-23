@@ -114,7 +114,7 @@ async def call_api(action: Callable[[MailprotectorClient], Awaitable[str]]) -> s
             args=args,
             path=last_call.get("path"),
             status_code=exc.status_code,
-            error_code=code_for_status(exc.status_code),
+            error_code="outcome_unknown" if exc.outcome_unknown else code_for_status(exc.status_code),
             latency_ms=(time.monotonic() - start) * 1000,
         )
-        return error_for_status(exc.status_code, exc.message)
+        return error_for_status(exc.status_code, exc.message, exc.outcome_unknown)

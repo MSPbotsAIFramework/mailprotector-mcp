@@ -36,10 +36,21 @@ class MailprotectorAPIError(Exception):
     envelope, it only reports what happened.
     """
 
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(self, status_code: int, message: str, *, outcome_unknown: bool = False) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.message = message
+        # True only for writes whose result cannot be told (timeout, drop, 3xx, 5xx,
+        # empty or non-XML body): the change may have been applied.
+        self.outcome_unknown = outcome_unknown
+
+
+_NOT_A_RESULT_ROOTS = frozenset({"html", "body", "head", "div", "error", "errors", "title", "p"})
+
+UNKNOWN_OUTCOME = (
+    "The request may have already been executed; check the current state in Mailprotector "
+    "before trying again. Do not retry blindly."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +102,38 @@ def _parse_account(elem: ET.Element) -> dict[str, Any]:
 
 def _parse_accounts(root: ET.Element) -> list[dict[str, Any]]:
     return [_parse_account(e) for e in root.findall("account")]
+
+
+def _parse_invoice(elem: ET.Element) -> dict[str, Any]:
+    return {
+        "id": _int(elem, "id"),
+        "account_id": _int(elem, "account_id"),
+        "number": _str(elem, "number"),
+        "invoice_date": _str(elem, "invoice_date"),
+        "due_date": _str(elem, "due_date"),
+        "invoice_status": _str(elem, "invoice_status"),
+        "discount": _str(elem, "discount"),
+        "total": _str(elem, "total"),
+        "terms": _str(elem, "terms"),
+        "notes": _str(elem, "notes"),
+    }
+
+
+def _parse_invoice_lines(parent: ET.Element) -> list[dict[str, Any]]:
+    lines = []
+    for e in parent.findall("invoice_line"):
+        nested = e.find("invoice_lines")
+        lines.append(
+            {
+                "id": _int(e, "id"),
+                "name": _str(e, "name"),
+                "description": _str(e, "description"),
+                "cost": _float(e, "cost"),
+                "retail": _float(e, "retail"),
+                "invoice_lines": _parse_invoice_lines(nested) if nested is not None else [],
+            }
+        )
+    return lines
 
 
 def _parse_domain(elem: ET.Element) -> dict[str, Any]:
@@ -314,6 +357,20 @@ _SCOPE_PATH = {
 }
 
 
+def _after_write(parse, root: ET.Element | None) -> dict[str, Any]:
+    """Parse a write's response; the write already happened, so a bad body is an unknown outcome."""
+    if root is None:
+        return {}
+    try:
+        return parse(root)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise MailprotectorAPIError(
+            200,
+            f"The response to the write could not be read. {UNKNOWN_OUTCOME}",
+            outcome_unknown=True,
+        ) from exc
+
+
 class MailprotectorClient:
     """One instance per request; built from that request's own credentials."""
 
@@ -347,44 +404,102 @@ class MailprotectorClient:
         *,
         params: dict[str, Any] | None = None,
         body: bytes | None = None,
+        write: bool = False,
+        expect: tuple[str, ...] | None = None,
     ) -> ET.Element | None:
+        """One call to the vendor. Reads retry on 429/5xx; writes are sent exactly once."""
+        write = write or method in ("POST", "PUT", "DELETE")
         params = {k: v for k, v in (params or {}).items() if v is not None}
         headers = {"Content-Type": "application/xml"} if body is not None else None
-        last_error: Exception | None = None
-        for attempt in range(_MAX_RETRIES):
+        label = f"{method} {path}"
+
+        def unknown(detail: str, status: int) -> MailprotectorAPIError:
+            return MailprotectorAPIError(
+                status, f"{label}: {detail}. {UNKNOWN_OUTCOME}", outcome_unknown=True
+            )
+
+        attempts = 1 if write else _MAX_RETRIES
+        for attempt in range(attempts):
             try:
                 response = await self._client.request(
-                    method, path, params=params, content=body, headers=headers
+                    method, path, params=params, content=body, headers=headers,
+                    follow_redirects=False,
                 )
             except httpx.TimeoutException as exc:
-                last_error = exc
                 self.last_call = {"method": method, "path": path, "status_code": 0}
+                if write:
+                    raise unknown(f"timed out ({type(exc).__name__})", 0) from exc
                 raise MailprotectorAPIError(0, f"Timed out calling Mailprotector: {exc}") from exc
-            except httpx.TransportError as exc:
-                last_error = exc
+            except httpx.RequestError as exc:
                 self.last_call = {"method": method, "path": path, "status_code": 0}
+                if write:
+                    raise unknown(f"connection failed ({type(exc).__name__})", 0) from exc
                 raise MailprotectorAPIError(0, f"Network error calling Mailprotector: {exc}") from exc
+            except Exception as exc:
+                if not write:
+                    raise
+                self.last_call = {"method": method, "path": path, "status_code": 0}
+                raise unknown(f"transport failure ({type(exc).__name__})", 0) from exc
 
-            self.last_call = {"method": method, "path": path, "status_code": response.status_code}
+            status = response.status_code
+            try:
+                _ = response.content
+            except httpx.RequestError as exc:
+                self.last_call = {"method": method, "path": path, "status_code": status}
+                if write:
+                    raise unknown(f"response could not be read ({type(exc).__name__})", status) from exc
+                raise MailprotectorAPIError(status, f"{label}: response could not be read") from exc
+            self.last_call = {"method": method, "path": path, "status_code": status}
 
-            if response.status_code < 400:
+            if write:
+                if 300 <= status < 400:
+                    raise unknown(f"got a redirect ({status}), not followed", status)
+                if status >= 500:
+                    raise unknown(f"upstream error {status}", status)
+                if status == 429:
+                    raise MailprotectorAPIError(
+                        429,
+                        f"{label}: rate limited (429). The request was NOT executed; "
+                        "wait a little and send it again.",
+                    )
+                if status < 300 and status != 204:
+                    if not response.content.strip():
+                        raise unknown(f"empty {status} response", status)
+                    try:
+                        root = ET.fromstring(response.content)
+                    except ET.ParseError as exc:
+                        raise unknown(f"{status} response was not XML", status) from exc
+                    tag = str(root.tag).lower()
+                    if (
+                        "{" in tag
+                        or tag in _NOT_A_RESULT_ROOTS
+                        or (expect and root.tag not in expect)
+                    ):
+                        raise unknown(f"{status} response was not the expected XML ({root.tag})", status)
+                    return root
+                if status == 204:
+                    return None
+                raise MailprotectorAPIError(status, f"{label} -> {status}: {response.text[:500]}")
+
+            if status < 400:
                 if not response.content:
                     return None
-                return ET.fromstring(response.content)
+                try:
+                    return ET.fromstring(response.content)
+                except ET.ParseError as exc:
+                    raise MailprotectorAPIError(
+                        status, f"{label}: response was not valid XML"
+                    ) from exc
 
-            if response.status_code in _RETRY_STATUS_CODES and attempt < _MAX_RETRIES - 1:
+            if status in _RETRY_STATUS_CODES and attempt < attempts - 1:
                 retry_after = response.headers.get("Retry-After")
                 delay = float(retry_after) if retry_after and retry_after.isdigit() else (2**attempt)
                 await asyncio.sleep(min(delay, 10.0))
                 continue
 
-            raise MailprotectorAPIError(
-                response.status_code,
-                f"{method} {path} -> {response.status_code}: {response.text[:500]}",
-            )
-        # Unreachable in practice (loop always returns or raises), kept for mypy.
+            raise MailprotectorAPIError(status, f"{label} -> {status}: {response.text[:500]}")
         self.last_call = {"method": method, "path": path, "status_code": 0}
-        raise MailprotectorAPIError(0, f"Exhausted retries calling Mailprotector: {last_error}")
+        raise MailprotectorAPIError(0, "Exhausted retries calling Mailprotector")
 
     # -- Accounts ----------------------------------------------------------
 
@@ -414,8 +529,8 @@ class MailprotectorClient:
     ) -> dict[str, Any]:
         path = f"/accounts/{account_id}/domains.xml" if account_id is not None else "/domains.xml"
         body = _build_flat_xml("domain", {"name": name, "parent_id": parent_id})
-        root = await self._request("POST", path, body=body)
-        return _parse_domain(root)
+        root = await self._request("POST", path, body=body, expect=("domain",))
+        return _after_write(_parse_domain, root)
 
     async def get_domain_traffic_report(
         self, *, domain_id: int, date_start: str | None, date_end: str | None
@@ -468,8 +583,8 @@ class MailprotectorClient:
                 "parent_id": parent_id,
             },
         )
-        root = await self._request("POST", path, body=body)
-        return _parse_user(root)
+        root = await self._request("POST", path, body=body, expect=("user",))
+        return _after_write(_parse_user, root)
 
     async def move_user(self, *, user_id: int, user_group_id: int) -> None:
         body = _build_bare_value_xml("user_group_id", user_group_id)
@@ -549,14 +664,17 @@ class MailprotectorClient:
                 "possible_spam_text": possible_spam_text,
             },
         )
-        root = await self._request("POST", path, body=body)
+        root = await self._request("POST", path, body=body, expect=("spam_tolerance",))
         if root is not None:
-            return _parse_spam_tolerance(root)
-        return await self.get_spam_tolerance(scope_type=scope_type, scope_id=scope_id)
+            return _after_write(_parse_spam_tolerance, root)
+        try:
+            return await self.get_spam_tolerance(scope_type=scope_type, scope_id=scope_id)
+        except Exception:
+            return {"status": "set", "note": "Applied; could not read back the new values."}
 
     async def reset_spam_tolerance(self, *, scope_type: str, scope_id: int) -> None:
         path = f"/{_SCOPE_PATH[scope_type]}/{scope_id}/reset_spam_tolerance.xml"
-        await self._request("GET", path)
+        await self._request("GET", path, write=True)
 
     # -- Settings --------------------------------------------------------------
 
@@ -576,3 +694,76 @@ class MailprotectorClient:
     async def get_dashboard_stats(self) -> dict[str, Any]:
         root = await self._request("GET", "/dashboard.xml")
         return _parse_dashboard_summary(root) if root is not None else {}
+
+    # -- Operations added for the explicit-grant tool set -------------------
+
+    async def get_user_group(self, user_group_id: int) -> dict[str, Any]:
+        root = await self._request("GET", f"/user_groups/{user_group_id}.xml")
+        return _parse_user_group(root) if root is not None else {}
+
+    async def list_invoices(self, *, account_id: int, limit: int, offset: int) -> list[dict[str, Any]]:
+        root = await self._request(
+            "GET", f"/accounts/{account_id}/invoices.xml", params={"limit": limit, "offset": offset}
+        )
+        return [_parse_invoice(e) for e in root.findall("invoice")] if root is not None else []
+
+    async def get_invoice(self, invoice_id: int) -> dict[str, Any]:
+        root = await self._request("GET", f"/invoices/{invoice_id}.xml")
+        if root is None:
+            return {}
+        result = _parse_invoice(root)
+        lines = root.find("invoice_lines")
+        result["invoice_lines"] = _parse_invoice_lines(lines) if lines is not None else []
+        return result
+
+    async def create_account(self, *, name: str) -> dict[str, Any]:
+        root = await self._request(
+            "POST", "/accounts.xml", body=_build_flat_xml("account", {"name": name}), expect=("account",)
+        )
+        return _after_write(_parse_account, root)
+
+    async def update_account(self, *, account_id: int, name: str) -> dict[str, Any]:
+        root = await self._request(
+            "PUT", f"/accounts/{account_id}.xml", body=_build_flat_xml("account", {"name": name}),
+            expect=("account",),
+        )
+        return _after_write(_parse_account, root)
+
+    async def delete_account(self, *, account_id: int) -> None:
+        await self._request("DELETE", f"/accounts/{account_id}.xml")
+
+    async def move_domain(self, *, domain_id: int, account_id: int) -> None:
+        await self._request(
+            "POST", f"/domains/{domain_id}/move.xml", body=_build_bare_value_xml("account_id", account_id)
+        )
+
+    async def delete_domain(self, *, domain_id: int) -> None:
+        await self._request("DELETE", f"/domains/{domain_id}.xml")
+
+    async def create_user_group(self, *, domain_id: int, name: str) -> dict[str, Any]:
+        root = await self._request(
+            "POST", f"/domains/{domain_id}/user_groups.xml", body=_build_flat_xml("user_group", {"name": name}),
+            expect=("user_group",),
+        )
+        return _after_write(_parse_user_group, root)
+
+    async def delete_user_group(self, *, user_group_id: int) -> None:
+        await self._request("DELETE", f"/user_groups/{user_group_id}.xml")
+
+    async def import_users(
+        self, *, scope_type: str, scope_id: int, mode: str | None, users: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        path = f"/{_SCOPE_PATH[scope_type]}/{scope_id}/import.xml"
+        root = ET.Element("import")
+        if mode:
+            ET.SubElement(root, "mode").text = mode
+        users_elem = ET.SubElement(root, "users")
+        for user in users:
+            elem = ET.SubElement(users_elem, "user")
+            for key in ("name", "password", "first_name", "last_name"):
+                if user.get(key) is not None:
+                    ET.SubElement(elem, key).text = str(user[key])
+        body = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        result = await self._request("POST", path, body=body, expect=("status",))
+        text = (result.text or "").strip() if result is not None else ""
+        return {"status": text or None}

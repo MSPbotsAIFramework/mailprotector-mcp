@@ -19,6 +19,7 @@ ErrorCode = Literal[
     "invalid_argument",
     "rate_limited",
     "upstream_error",
+    "outcome_unknown",
 ]
 
 # Mailprotector only documents 200/201/403 explicitly. 401/404/422/429 are an
@@ -46,14 +47,21 @@ def code_for_status(status_code: int) -> ErrorCode:
     return "upstream_error"
 
 
-def error_envelope(code: ErrorCode, message: str) -> str:
+def error_envelope(code: ErrorCode, message: str, retryable: bool | None = None) -> str:
     """Build the JSON string a tool returns on failure."""
+    if retryable is None:
+        retryable = code in _RETRYABLE_CODES
     return json.dumps(
-        {"error": {"code": code, "message": message, "retryable": code in _RETRYABLE_CODES}},
+        {"error": {"code": code, "message": message, "retryable": retryable}},
         separators=(",", ":"),
         ensure_ascii=False,
     )
 
 
-def error_for_status(status_code: int, message: str) -> str:
-    return error_envelope(code_for_status(status_code), message)
+def error_for_status(status_code: int, message: str, outcome_unknown: bool = False) -> str:
+    if outcome_unknown:
+        return error_envelope("outcome_unknown", message, retryable=False)
+    code = code_for_status(status_code)
+    if 400 <= status_code < 500 and status_code != 429:
+        return error_envelope(code, message, retryable=False)
+    return error_envelope(code, message)
